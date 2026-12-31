@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from tqdm import tqdm
+
 
 MODEL_NAME = "discogs-effnet-bs64-1.pb"
 MODEL_URL = (
@@ -189,6 +191,136 @@ class DiscogsEffNetExtractor:
                 f"(segments, dimensions), got {embeddings.shape}"
             )
         return embeddings.tolist()
+
+    def extract_window_embeddings(
+        self,
+        audio_path: str | Path,
+        *,
+        step_seconds: float = 1.0,
+    ) -> tuple[list[float], list[list[float]]]:
+        """Return cached embeddings sampled at regular intervals from an audio file."""
+        if not math.isfinite(step_seconds) or step_seconds <= 0:
+            raise ValueError("Embedding interval must be finite and positive")
+
+        path = Path(audio_path).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"Audio file not found: {path}")
+
+        try:
+            import essentia
+            import numpy as np
+            from essentia.standard import (
+                MonoLoader,  # pyright: ignore[reportAttributeAccessIssue]
+            )
+        except ImportError as error:
+            raise RuntimeError(
+                'Install the optional dependencies with: '
+                'pip install -e ".[discogs-effnet]"'
+            ) from error
+
+        sample_rate = 16000
+        audio = MonoLoader(
+            filename=str(path),
+            sampleRate=sample_rate,
+            resampleQuality=4,
+        )()
+        if audio.size == 0:
+            raise ValueError(f"Audio file is empty: {path}")
+
+        file_stat = path.stat()
+        duration = audio.size / sample_rate
+        identity = (
+            f"audio-sequence:{path.resolve()}:{file_stat.st_size}:"
+            f"{file_stat.st_mtime_ns}:{step_seconds:.6f}"
+        )
+        cache_path, model_fingerprint, cache_identity = self._cache_path(identity, path)
+        sequence_cache_path = cache_path.with_suffix(".npz")
+
+        if sequence_cache_path.is_file():
+            with np.load(sequence_cache_path, allow_pickle=False) as cached:
+                if (
+                    int(cached["schema_version"][0]) != 1
+                    or str(cached["model_sha256"][0]) != model_fingerprint
+                    or str(cached["identity"][0]) != cache_identity
+                ):
+                    raise ValueError(
+                        f"Invalid DJmix embedding cache entry: {sequence_cache_path}"
+                    )
+                cached_times = np.asarray(cached["start_times"], dtype=np.float64)
+                cached_embeddings = np.asarray(cached["embeddings"], dtype=np.float32)
+            if (
+                cached_times.ndim != 1
+                or cached_embeddings.ndim != 2
+                or cached_embeddings.shape[0] != cached_times.size
+                or cached_embeddings.shape[0] == 0
+                or not np.isfinite(cached_times).all()
+                or not np.isfinite(cached_embeddings).all()
+            ):
+                raise ValueError(
+                    f"Invalid DJmix embedding cache data: {sequence_cache_path}"
+                )
+            return cached_times.tolist(), cached_embeddings.tolist()
+
+        model = self._get_model()
+        with tqdm(total=1, desc="Extracting DJmix embeddings") as progress:
+            warning_logging = essentia.log.warningActive
+            # The EffNet backend repeats this teardown warning per frame.
+            essentia.log.warningActive = False
+            try:
+                segment_embeddings = np.asarray(model(audio), dtype=np.float32)
+            finally:
+                essentia.log.warningActive = warning_logging
+            progress.update(1)
+
+        if (
+            segment_embeddings.ndim != 2
+            or segment_embeddings.shape[0] == 0
+            or segment_embeddings.shape[1] == 0
+        ):
+            raise ValueError(
+                "Expected non-empty DJmix embeddings with shape "
+                f"(segments, dimensions), got {segment_embeddings.shape}"
+            )
+        if not np.isfinite(segment_embeddings).all():
+            raise ValueError("DJmix embeddings contain non-finite values")
+
+        start_times = np.arange(0.0, duration, step_seconds, dtype=np.float64)
+        source_positions = (
+            start_times * segment_embeddings.shape[0] / duration
+        )
+        left_indices = np.floor(source_positions).astype(np.int64)
+        right_indices = np.minimum(left_indices + 1, segment_embeddings.shape[0] - 1)
+        weights = (source_positions - left_indices)[:, np.newaxis].astype(np.float32)
+        sampled_embeddings = (
+            segment_embeddings[left_indices] * (1.0 - weights)
+            + segment_embeddings[right_indices] * weights
+        )
+
+        sequence_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=sequence_cache_path.parent,
+                prefix=f".{sequence_cache_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as cache_file:
+                temporary_path = Path(cache_file.name)
+                np.savez_compressed(
+                    cache_file,
+                    schema_version=np.asarray([1], dtype=np.int8),
+                    model_sha256=np.asarray([model_fingerprint]),
+                    identity=np.asarray([cache_identity]),
+                    start_times=start_times,
+                    embeddings=sampled_embeddings,
+                )
+            os.replace(temporary_path, sequence_cache_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+        return start_times.tolist(), sampled_embeddings.tolist()
 
     def extract_embedding(
         self,
