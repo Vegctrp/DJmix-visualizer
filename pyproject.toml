@@ -1,0 +1,12 @@
+[project]
+name = "dj-visualizer"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "essentia-tensorflow>=2.1b6.dev1438",
+    "numpy>=2.6.0",
+    "tensorflow[and-cuda]>=2.22.1",
+    "tqdm>=4.70.2",
+]
